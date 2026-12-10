@@ -1,0 +1,6 @@
+# Raw vendor data (licensed; manifest holds account download URLs) - kept local, re-upload to rebuild
+data/raw/
+# Processed parquet is rebuilt from data/raw with scripts/ingest_databento_ohlcv.py
+data/processed/**/*.parquet
+__pycache__/
+.DS_Store
