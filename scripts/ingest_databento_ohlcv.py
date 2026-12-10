@@ -3,7 +3,10 @@
 split by symbol, CSV + zstd) into clean Parquet files.
 
 Usage:
-    python3 scripts/ingest_databento_ohlcv.py data/raw/databento/<JOB_ID> --root MNQ
+    python3 scripts/ingest_databento_ohlcv.py data/raw/databento/<JOB_A> [<JOB_B> ...] --root MNQ [--csv]
+
+Accepts CSV (.csv.zst) and DBN (.dbn.zst) downloads. Overlapping bars across
+jobs are de-duplicated (later job on the command line wins) and reported.
 
 Writes to data/processed/<ROOT>/:
     <root>_1m_outrights.parquet   every outright contract, every bar
@@ -46,33 +49,66 @@ TICK = {"MNQ": 0.25, "NQ": 0.25, "MES": 0.25, "ES": 0.25, "M2K": 0.1, "RTY": 0.1
 RTH_START, RTH_END = time(9, 30), time(16, 0)
 
 
-def expiry_key(sym: str, root: str, start_year: int, end_year: int) -> tuple[int, int]:
+def expiry_key(sym: str, root: str, first_bar_year: int) -> tuple[int, int]:
+    """Single-digit year codes are ambiguous; the expiry year is the first year
+    ending in that digit that is >= the year the contract first traded."""
     m = re.fullmatch(rf"{root}([FGHJKMNQUVXZ])(\d)", sym)
     if not m:
         raise ValueError(f"not an outright: {sym}")
     d = int(m.group(2))
-    years = [y for y in (2010 + d, 2020 + d, 2030 + d) if start_year - 1 <= y <= end_year + 3]
-    if len(years) != 1:
-        raise ValueError(f"ambiguous year for {sym}: {years}")
-    return years[0], MONTHS[m.group(1)]
+    y = first_bar_year - first_bar_year % 10 + d
+    if y < first_bar_year:
+        y += 10
+    return y, MONTHS[m.group(1)]
 
 
-def load(job_dir: str) -> pd.DataFrame:
-    files = sorted(glob.glob(os.path.join(job_dir, "*.ohlcv-1m.*.csv.zst")))
-    if not files:
-        raise SystemExit(f"no ohlcv-1m csv.zst files in {job_dir}")
-    frames = [pd.read_csv(f, compression="zstd") for f in files]
+def _read_one(path: str) -> pd.DataFrame:
+    if path.endswith(".dbn.zst") or path.endswith(".dbn"):
+        import databento as db
+        d = db.DBNStore.from_file(path).to_df(price_type="float", pretty_ts=True, map_symbols=True)
+        return d.reset_index()
+    return pd.read_csv(path, compression="zstd" if path.endswith(".zst") else None)
+
+
+def load(job_dirs: list[str]) -> tuple[pd.DataFrame, list[str]]:
+    """Read every job dir, tag rows with job order, and de-duplicate overlapping
+    bars (later job wins). Returns the frame and a list of overlap notes."""
+    frames = []
+    for k, job_dir in enumerate(job_dirs):
+        files = sorted(glob.glob(os.path.join(job_dir, "*.ohlcv-1m.*.csv.zst")) +
+                       glob.glob(os.path.join(job_dir, "*.ohlcv-1m.*.dbn.zst")))
+        if not files:
+            raise SystemExit(f"no ohlcv-1m csv.zst/dbn.zst files in {job_dir}")
+        d = pd.concat([_read_one(f) for f in files], ignore_index=True)
+        d["job"] = k
+        frames.append(d)
     df = pd.concat(frames, ignore_index=True)
     df["ts_utc"] = pd.to_datetime(df["ts_event"], utc=True)
-    df["ts_et"] = df["ts_utc"].dt.tz_convert(ET)
-    df["session_date"] = (df["ts_et"] + pd.Timedelta(hours=6)).dt.date
     df = df.drop(columns=["ts_event", "rtype", "publisher_id"])
-    df["session_date"] = pd.to_datetime(df["session_date"]).dt.date
     for c in ("open", "high", "low", "close"):
         df[c] = df[c].astype("float64")
-    df["volume"] = df["volume"].astype("int32")
-    df["instrument_id"] = df["instrument_id"].astype("int32")
-    return df
+    df["volume"] = df["volume"].astype("int64")
+    df["instrument_id"] = df["instrument_id"].astype("int64")
+
+    notes = []
+    key = ["symbol", "ts_utc"]
+    dup = df[df.duplicated(key, keep=False)]
+    if len(dup):
+        cols = ["open", "high", "low", "close", "volume"]
+        g = dup.groupby(key)[cols].nunique()
+        mismatch = (g > 1).any(axis=1)
+        notes.append(f"{len(g):,} bars appear in more than one download; "
+                     f"{int(mismatch.sum()):,} of them differ in OHLCV (newer download kept).")
+        if mismatch.any():
+            ex = g[mismatch].head(5).index.tolist()
+            notes.append("Examples of differing bars: " + ", ".join(f"{s} {t}" for s, t in ex))
+    df = df.sort_values("job").drop_duplicates(key, keep="last").drop(columns="job")
+
+    df["ts_et"] = df["ts_utc"].dt.tz_convert(ET)
+    df["session_date"] = (df["ts_et"] + pd.Timedelta(hours=6)).dt.date
+    front_cols = ["ts_et", "session_date", "symbol", "open", "high", "low", "close", "volume"]
+    df = df[front_cols + [c for c in df.columns if c not in front_cols]]
+    return df.reset_index(drop=True), notes
 
 
 def build_continuous(out: pd.DataFrame, order: dict[str, tuple]) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -123,8 +159,8 @@ def build_continuous(out: pd.DataFrame, order: dict[str, tuple]) -> tuple[pd.Dat
     return cont, rolls
 
 
-def qc(out, spreads, cont, rolls, conditions, root, job_id) -> str:
-    L = [f"# {root} 1-minute data QC report", "", f"Source: Databento GLBX.MDP3 ohlcv-1m, batch job `{job_id}`.",
+def qc(out, spreads, cont, rolls, conditions, root, job_id, notes=()) -> str:
+    L = [f"# {root} 1-minute data QC report", "", f"Source: Databento GLBX.MDP3 ohlcv-1m, batch job(s) `{job_id}`.",
          "Data type: **historical exchange bar data** (input for backtests, not trade results).", ""]
     L += ["## Coverage", "",
           f"- Outright contracts: {out.symbol.nunique()} ({', '.join(sorted(out.symbol.unique(), key=lambda s: ORDER[s]))})",
@@ -133,6 +169,8 @@ def qc(out, spreads, cont, rolls, conditions, root, job_id) -> str:
           f"- First bar (ET): {out.ts_et.min()}; last bar (ET): {out.ts_et.max()}",
           f"- Sessions in continuous series: {cont.session_date.nunique():,}", ""]
 
+    if notes:
+        L += ["## Overlapping downloads", ""] + [f"- {n}" for n in notes] + [""]
     tick = TICK.get(root)
     bad_hl = out[(out.high < out[["open", "close"]].max(axis=1)) | (out.low > out[["open", "close"]].min(axis=1))]
     dups = out.duplicated(["symbol", "ts_utc"]).sum()
@@ -174,14 +212,14 @@ def qc(out, spreads, cont, rolls, conditions, root, job_id) -> str:
 
     # largest 1m moves in the continuous series, excluding roll boundaries
     c = cont.copy()
-    c["ret"] = c.close_adj.pct_change()
+    c["ret"] = c.close.pct_change()  # unadjusted: % moves on back-adjusted prices are distorted
     c["same_contract"] = c.symbol.eq(c.symbol.shift())
     big = c[c.same_contract].reindex(c[c.same_contract].ret.abs().sort_values(ascending=False).index).head(10)
     L += ["## Largest close-to-close 1m moves (same contract)", "",
           "Check these against known events before trusting them; they could be real (news) or bad prints.", "",
           "| ts (ET) | symbol | prev close -> close | move |", "|---|---|---|---|"]
     for r in big.itertuples():
-        prev = r.close - (r.close_adj - r.close_adj / (1 + r.ret))
+        prev = r.close / (1 + r.ret)
         L.append(f"| {r.ts_et} | {r.symbol} | {prev:.2f} -> {r.close:.2f} | {r.ret*100:+.2f}% |")
 
     L += ["", "## Roll schedule", "", f"{len(rolls)} rolls. Rule: front = highest volume in the previous session.", "",
@@ -196,23 +234,27 @@ ORDER: dict = {}
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("job_dir")
+    ap.add_argument("job_dirs", nargs="+", help="one or more Databento job dirs, oldest first")
     ap.add_argument("--root", required=True, help="product root, e.g. MNQ, ES")
     ap.add_argument("--out", default="data/processed")
+    ap.add_argument("--csv", action="store_true", help="also write the continuous series as CSV (ET timestamps)")
     a = ap.parse_args()
     root = a.root.upper()
-    job_id = os.path.basename(os.path.normpath(a.job_dir))
+    job_ids = [os.path.basename(os.path.normpath(j)) for j in a.job_dirs]
 
-    df = load(a.job_dir)
+    df, notes = load(a.job_dirs)
     is_spread = df.symbol.str.contains("-")
     spreads, out = df[is_spread].copy(), df[~is_spread].copy()
-    y0, y1 = out.ts_utc.min().year, out.ts_utc.max().year
-    ORDER.update({s: expiry_key(s, root, y0, y1) for s in out.symbol.unique()})
+    first_year = out.groupby("symbol").ts_utc.min().dt.year
+    ORDER.update({s: expiry_key(s, root, int(first_year[s])) for s in out.symbol.unique()})
     out["expiry_ym"] = out.symbol.map(lambda s: "%d-%02d" % ORDER[s])
 
     cont, rolls = build_continuous(out, ORDER)
-    cond_path = os.path.join(a.job_dir, "condition.json")
-    conditions = json.load(open(cond_path)) if os.path.exists(cond_path) else []
+    conditions = []
+    for j in a.job_dirs:
+        p = os.path.join(j, "condition.json")
+        if os.path.exists(p):
+            conditions += json.load(open(p))
     deg = {c["date"] for c in conditions if c["condition"] != "available"}
     cont["degraded_day"] = cont.ts_utc.dt.strftime("%Y-%m-%d").isin(deg)
 
@@ -222,10 +264,16 @@ def main():
     out.sort_values(["symbol", "ts_utc"]).to_parquet(f"{od}/{lo}_1m_outrights.parquet", index=False, compression="zstd")
     spreads.sort_values(["symbol", "ts_utc"]).to_parquet(f"{od}/{lo}_1m_spreads.parquet", index=False, compression="zstd")
     cont.to_parquet(f"{od}/{lo}_1m_continuous.parquet", index=False, compression="zstd")
+    if a.csv:
+        c = cont.drop(columns=["ts_utc", "instrument_id"]).copy()
+        c["ts_et"] = c.ts_et.dt.strftime("%Y-%m-%d %H:%M:%S")
+        c.to_csv(f"{od}/{lo}_1m_continuous_et.csv.gz", index=False, compression="gzip")
     rolls.to_csv(f"{od}/{lo}_rolls.csv", index=False)
     with open(f"{od}/{lo}_qc_report.md", "w") as f:
-        f.write(qc(out, spreads, cont, rolls, conditions, root, job_id))
+        f.write(qc(out, spreads, cont, rolls, conditions, root, ", ".join(job_ids), notes))
     print(f"wrote {od}: {len(out):,} outright bars, {len(cont):,} continuous bars, {len(rolls)} rolls")
+    for n in notes:
+        print(" ", n)
 
 
 if __name__ == "__main__":
